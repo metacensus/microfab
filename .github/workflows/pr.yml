@@ -7,10 +7,36 @@ on:
   pull_request:
   workflow_dispatch: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # A pull request that changes only Markdown or docs/ skips build and FVT.
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD^1 HEAD | grep -qvE '\.md$|^docs/'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   versions:
     name: Read Fabric versions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       FABRIC_VERSION: ${{ steps.read.outputs.FABRIC_VERSION }}
       FABRIC_CA_VERSION: ${{ steps.read.outputs.FABRIC_CA_VERSION }}
@@ -23,8 +49,10 @@ jobs:
   # Lint, Compile and Core Function Tests
   build:
     name: Build and test (${{ matrix.fabric }})
-    needs: [versions]
+    needs: [changes, versions]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy: &fabric-versions
       matrix:
         fabric:
@@ -66,8 +94,10 @@ jobs:
 
   fvt:
     name: Functional Tests (${{ matrix.fabric }})
-    needs: [versions, build]
+    needs: [changes, versions, build]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy: *fabric-versions
     steps:
       - uses: actions/checkout@v4
@@ -105,9 +135,11 @@ jobs:
   # The one required check: matrix job names carry Fabric versions, which change.
   success:
     name: Pull request success
-    needs: [versions, build, fvt]
+    needs: [changes, versions, build, fvt]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+      # build and fvt are skipped, by design, only when no code changed.
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || (needs.changes.outputs.code == 'true' && contains(needs.*.result, 'skipped'))
         run: exit 1
